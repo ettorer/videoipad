@@ -1,0 +1,17 @@
+[Unit]
+Description=videoipad USB video streamer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=navipi
+Group=navipi
+WorkingDirectory=/home/navipi/videoipad
+ExecStart=/usr/bin/python3 /home/navipi/videoipad/video_streamer.py --device /dev/sdb1
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
