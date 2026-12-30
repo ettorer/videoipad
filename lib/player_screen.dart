@@ -26,7 +26,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   static const _captionOffKey = 'captionOff';
   static const _captionLanguageKey = 'captionLanguage';
   static const _captionTitleKey = 'captionTitle';
-  static const _saveInterval = Duration(seconds: 30);
+  static const _saveInterval = Duration(seconds: 5);
 
   final FileAccess _files = FileAccess();
   final StreamerClient _streamer = StreamerClient();
@@ -34,7 +34,12 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   Player? _player;
   VideoController? _videoController;
   StreamSubscription<String>? _errorSub;
+  StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<bool>? _playingSub;
   Timer? _saveTimer;
+  int _lastPositionMs = 0;
+  int _playbackBaseMs = 0;
+  final Stopwatch _playbackClock = Stopwatch();
 
   OpenedVideo? _opened;
   String? _status;
@@ -45,6 +50,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
   OpenedVideo? _queuedIncoming;
   StreamerServer? _networkServer;
   StreamerVideo? _networkVideo;
+  LibraryCache? _libraryCache;
 
   @override
   void initState() {
@@ -62,6 +68,8 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _saveTimer?.cancel();
     unawaited(_saveProgress());
     unawaited(_errorSub?.cancel());
+    unawaited(_positionSub?.cancel());
+    unawaited(_playingSub?.cancel());
     unawaited(_incomingSub?.cancel());
     unawaited(_player?.dispose());
     unawaited(_files.setKeepAwake(false));
@@ -188,9 +196,17 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     if (!mounted) {
       return;
     }
+    await _saveProgress();
+    _syncLibraryCacheProgress();
+    if (!mounted) {
+      return;
+    }
     final choice = await Navigator.of(context).push<LibraryChoice>(
       MaterialPageRoute<LibraryChoice>(
-        builder: (context) => const LibraryScreen(),
+        builder: (context) => LibraryScreen(
+          cache: _libraryCache,
+          onCacheChanged: (cache) => _libraryCache = cache,
+        ),
       ),
     );
     if (choice == null || !mounted) {
@@ -211,13 +227,21 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       _networkServer = choice.server;
       _networkVideo = choice.video;
       await _files.setKeepAwake(true);
+      _lastPositionMs = 0;
       await player.open(Media(choice.video.url), play: false);
       await _waitUntilReady(player);
-      final startMs = choice.startOver ? 0 : choice.video.progressMs;
+      var startMs = choice.startOver ? 0 : choice.video.progressMs;
+      if (!choice.startOver) {
+        try {
+          final state = await _streamer.getState(choice.server, choice.video.id);
+          startMs = state['progressMs'] as int? ?? startMs;
+        } catch (_) {}
+      }
       if (startMs > 0) {
         await player.seek(Duration(milliseconds: startMs));
+        _lastPositionMs = startMs;
       }
-      if (choice.startOver) {
+      if (choice.startOver && choice.video.progressMs > 0) {
         await _streamer.saveState(
           choice.server,
           choice.video.id,
@@ -225,6 +249,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
         );
       }
       await _applyNetworkTracks(player, choice.video);
+      _resetPlaybackClock(startMs);
       await player.play();
       _startSaveTimer();
       if (mounted) {
@@ -377,6 +402,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     _opened = video;
     _networkServer = null;
     _networkVideo = null;
+    _lastPositionMs = 0;
     await _files.setKeepAwake(true);
 
     var playablePath = video.path;
@@ -398,6 +424,7 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       await player.seek(Duration(milliseconds: savedMs));
     }
     await _applySavedCaptions(player);
+    _resetPlaybackClock(savedMs ?? 0, start: !resumePaused);
     if (resumePaused) {
       await player.pause();
     }
@@ -426,7 +453,81 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
       }
       _showMessage(message);
     });
+    _positionSub = player.stream.position.listen((position) {
+      final positionMs = position.inMilliseconds;
+      if (positionMs > 0) {
+        _lastPositionMs = positionMs;
+        _resetPlaybackClock(positionMs, start: player.state.playing);
+      }
+    });
+    _playingSub = player.stream.playing.listen((playing) {
+      if (playing) {
+        if (!_playbackClock.isRunning) {
+          _playbackClock.start();
+        }
+      } else {
+        _pausePlaybackClock();
+      }
+    });
     return player;
+  }
+
+  void _resetPlaybackClock(int positionMs, {bool start = true}) {
+    _playbackBaseMs = positionMs < 0 ? 0 : positionMs;
+    _playbackClock
+      ..reset()
+      ..stop();
+    if (start) {
+      _playbackClock.start();
+    }
+  }
+
+  void _pausePlaybackClock() {
+    if (!_playbackClock.isRunning) {
+      return;
+    }
+    _playbackBaseMs += _playbackClock.elapsedMilliseconds;
+    _playbackClock
+      ..stop()
+      ..reset();
+  }
+
+  int _clockPositionMs() {
+    return _playbackBaseMs +
+        (_playbackClock.isRunning ? _playbackClock.elapsedMilliseconds : 0);
+  }
+
+  int _currentPositionMs(Player player) {
+    final liveMs = player.state.position.inMilliseconds;
+    if (liveMs > 0) {
+      return liveMs;
+    }
+    if (_lastPositionMs > 0) {
+      return _lastPositionMs;
+    }
+    return _clockPositionMs();
+  }
+
+  Future<int> _resolvePositionMs(Player player) async {
+    var positionMs = _currentPositionMs(player);
+    final platform = player.platform;
+    if (positionMs <= 0 && platform is NativePlayer) {
+      try {
+        final raw = await platform.getProperty('time-pos');
+        final seconds = double.tryParse(raw.replaceAll(',', '.'));
+        if (seconds != null && seconds > 0) {
+          positionMs = (seconds * 1000).round();
+        }
+      } catch (_) {}
+    }
+    final clockMs = _clockPositionMs();
+    if (clockMs > positionMs) {
+      positionMs = clockMs;
+    }
+    if (positionMs > 0) {
+      _lastPositionMs = positionMs;
+    }
+    return positionMs;
   }
 
   Future<void> _waitUntilReady(Player player) async {
@@ -445,17 +546,34 @@ class _PlayerScreenState extends State<PlayerScreen> with WidgetsBindingObserver
     });
   }
 
-  Future<void> _saveProgress() async {
+  void _syncLibraryCacheProgress() {
+    final cache = _libraryCache;
+    final video = _networkVideo;
     final player = _player;
-    if (player == null || _opened == null) {
+    if (cache == null || video == null || player == null) {
       return;
     }
-    final positionMs = player.state.position.inMilliseconds;
-    if (positionMs < 0) {
+    final positionMs = _currentPositionMs(player);
+    if (positionMs <= 0) {
+      return;
+    }
+    _libraryCache = cache.copyWithVideoProgress(video.id, positionMs);
+  }
+
+  Future<void> _saveProgress() async {
+    final player = _player;
+    if (player == null) {
       return;
     }
     final networkServer = _networkServer;
     final networkVideo = _networkVideo;
+    if (_opened == null && (networkServer == null || networkVideo == null)) {
+      return;
+    }
+    final positionMs = await _resolvePositionMs(player);
+    if (positionMs <= 0) {
+      return;
+    }
     if (networkServer != null && networkVideo != null) {
       try {
         await _streamer.saveState(

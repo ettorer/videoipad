@@ -4,8 +4,38 @@ import 'package:material_ui/material_ui.dart';
 
 import 'streamer_client.dart';
 
+class LibraryCache {
+  const LibraryCache({
+    required this.server,
+    required this.videos,
+    this.folder = '',
+  });
+
+  final StreamerServer server;
+  final List<StreamerVideo> videos;
+  final String folder;
+
+  LibraryCache copyWithVideoProgress(String videoId, int progressMs) {
+    return LibraryCache(
+      server: server,
+      folder: folder,
+      videos: [
+        for (final video in videos)
+          video.id == videoId ? video.copyWith(progressMs: progressMs) : video,
+      ],
+    );
+  }
+}
+
 class LibraryScreen extends StatefulWidget {
-  const LibraryScreen({super.key});
+  const LibraryScreen({
+    super.key,
+    this.cache,
+    this.onCacheChanged,
+  });
+
+  final LibraryCache? cache;
+  final ValueChanged<LibraryCache>? onCacheChanged;
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -22,12 +52,33 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void initState() {
     super.initState();
+    final cache = widget.cache;
+    if (cache != null) {
+      _server = cache.server;
+      _videos = cache.videos;
+      _folder = cache.folder;
+      _loading = false;
+      return;
+    }
     unawaited(_refresh(discover: true));
   }
 
+  void _publishCache() {
+    final server = _server;
+    if (server == null) {
+      return;
+    }
+    widget.onCacheChanged?.call(
+      LibraryCache(server: server, videos: _videos, folder: _folder),
+    );
+  }
+
   Future<void> _refresh({required bool discover}) async {
+    final keepVisible = !_loading && _server != null && !discover;
     setState(() {
-      _loading = true;
+      if (!keepVisible) {
+        _loading = true;
+      }
       _error = null;
     });
     try {
@@ -64,6 +115,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
           _folder = '';
         }
       });
+      _publishCache();
     } catch (error) {
       if (!mounted) {
         return;
@@ -142,7 +194,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     try {
-      await _client.unmount(server);
+      try {
+        await _client.unmount(server);
+      } catch (error) {
+        final latest = await _client.status(server);
+        if (latest.mounted) {
+          rethrow;
+        }
+      }
       await _refresh(discover: false);
     } catch (error) {
       if (!mounted) {
@@ -157,6 +216,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<void> _choose(StreamerVideo video) async {
     final server = _server;
     if (server == null) {
+      return;
+    }
+    try {
+      video = video.applyState(await _client.getState(server, video.id));
+    } catch (_) {
+      // Keep the cached progress if the streamer cannot refresh this file.
+    }
+    if (!mounted) {
       return;
     }
     var startOver = video.progressMs <= 0;
@@ -204,6 +271,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     setState(() {
       _folder = _folder.isEmpty ? name : '$_folder/$name';
     });
+    _publishCache();
   }
 
   void _goUp() {
@@ -213,6 +281,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     setState(() {
       _folder = parentFolder(_folder);
     });
+    _publishCache();
   }
 
   @override
@@ -244,25 +313,29 @@ class _LibraryScreenState extends State<LibraryScreen> {
               tooltip: 'Unmount USB',
             ),
           IconButton(
-            onPressed: _loading ? null : () => _refresh(discover: true),
+            onPressed: _loading ? null : () => _refresh(discover: _server == null),
             icon: const Icon(Icons.refresh),
-            tooltip: 'Scan again',
+            tooltip: _server == null ? 'Scan again' : 'Refresh library',
           ),
         ],
       ),
       body: _loading
-          ? const Center(
+          ? Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  CircularProgressIndicator(),
-                  SizedBox(height: 16),
-                  Text('Looking for the video streamer…'),
+                  const CircularProgressIndicator(),
+                  const SizedBox(height: 16),
+                  Text(
+                    _server == null
+                        ? 'Looking for the video streamer…'
+                        : 'Refreshing the library…',
+                  ),
                 ],
               ),
             )
           : RefreshIndicator(
-              onRefresh: () => _refresh(discover: true),
+              onRefresh: () => _refresh(discover: _server == null),
               child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
@@ -272,12 +345,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       child: Text(_error!, style: const TextStyle(color: Colors.redAccent)),
                     ),
                   if (server != null) ...[
-                    Text(server.name, style: Theme.of(context).textTheme.titleMedium),
+                    Text(server.displayName, style: Theme.of(context).textTheme.titleMedium),
                     const SizedBox(height: 4),
                     Text(
                       server.mounted
                           ? 'USB mounted: ${server.volumeName ?? 'drive'} · ${server.baseUrl}'
-                          : 'Waiting for a USB drive on ${server.baseUrl}',
+                          : 'Video USB is unmounted on ${server.displayName}. Plug it in again to remount.',
                     ),
                     if (_folder.isNotEmpty) ...[
                       const SizedBox(height: 4),

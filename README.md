@@ -21,10 +21,12 @@ Local playback:
 Network playback:
 
 - Tap **Network** to discover streamers on the LAN.
+- Show each streamer as `videoipad streamer` plus its hostname.
 - If more than one streamer is found, choose which one to open.
+- After a streamer is open, **Network** shows the cached folder list. Use refresh to reload that streamer.
 - Browse the USB library by folder. Folders are treated as TV series or compilations, for example by director or genre.
 - If a chosen film already has saved progress, ask whether to continue or start over.
-- Save progress, caption choice, and speech language back to the streamer.
+- Save progress, caption choice, and speech language back to the streamer. Network progress is stored on the Pi USB drive next to the video as `.<filename>.json`, with the same milliseconds also written to `.<filename>`. Refresh is not required for resume; the app reloads that saved state when the video is opened.
 
 The iPad asks for Local Network access the first time it searches for a streamer.
 
@@ -38,6 +40,7 @@ The iPad asks for Local Network access the first time it searches for a streamer
 - Stores playback state on the USB drive.
 - Answers SSDP searches and publishes a UPnP MediaServer description at `/device.xml`.
 - Can close open video handles and unmount the drive so it can be swapped.
+- Suspends the video USB after 5 minutes of no list or stream requests, then wakes it when the app asks for the library or a video.
 
 Folders on the USB drive are kept in each video `path`, so the app can rebuild the folder tree. A file in a series folder looks like:
 
@@ -130,7 +133,9 @@ systemctl status videoipad-streamer.service
 curl http://127.0.0.1:8765/api/status
 ```
 
-Unmount and release operate on `/dev/sdb1` only, so the music disk stays mounted.
+Unmount and release operate on `/dev/sdb1` only, so the music disk stays mounted. After unmount, the streamer waits until that USB drive is plugged in again.
+
+The video USB is suspended after 5 minutes without a library or stream request. `GET /api/status` leaves it suspended. The next `/api/videos` or `/media/` request wakes it.
 
 If the iPad finds more than one streamer, pick the Pi from the list.
 

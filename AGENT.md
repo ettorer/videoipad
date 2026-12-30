@@ -31,12 +31,16 @@ Prefer existing Flutter modules or Apple playback APIs when they already cover a
 
 - **Network** sits immediately to the right of **Open video**, and the same action is in the player top bar.
 - Discover streamers with SSDP. If SSDP finds none, scan the local `/24` for `GET /api/status` on port `8765`.
+- After a streamer is found, show `videoipad streamer` and the streamer hostname from `/api/status`.
 - If more than one streamer is found, ask which one to open. If only one is found, connect to it.
+- After a streamer library is open, keep that list in memory. Tapping **Network** again shows the cached folders and videos, including the folder that was open.
+- The refresh icon and pull-to-refresh reload the current streamer only. They browse the LAN again only when no streamer is connected.
 - Show the USB library as folders plus videos. Folders represent TV series or compilations by director, genre, or similar.
 - Folder rows use a yellow folder icon. Video rows use the movie icon.
 - Each video JSON object must include `path`, the path inside the USB drive, so the UI can rebuild the folder tree.
 - If the chosen video has progress greater than 0, ask **Continue** or **Start over**.
 - Save progress, caption off/language/title, and speech language back to the streamer.
+- Network progress lives on the streamer USB drive next to the video as `.<filename>.json` and `.<filename>`. Resume must reload that state instead of trusting a stale cached `progressMs` of 0.
 
 ### USB streamer
 
@@ -46,7 +50,13 @@ Prefer existing Flutter modules or Apple playback APIs when they already cover a
   - unmount the video USB drive so it can be removed or swapped
   - list videos as JSON with format, length, playing progress, caption off/language, speech language, USB path, and stream URL
   - save caption and speech state, and progress
+- Read PUT bodies sent with either `Content-Length` or `Transfer-Encoding: chunked`. The iPad HTTP client may omit Content-Length.
 - Close open media handles before unmount. An open stream makes the drive busy.
+- If unmount or release fails, resume USB detection. A leftover blocked refresh makes the iPad keep saying the drive is waiting after it is mounted again.
+- After a successful unmount, leave `/dev/sdb1` unmounted until the drive is unplugged or mounted again. Do not remount it on the next refresh.
+- After 300 seconds with no video list, stream, or playback-state request, suspend the video USB drive. Keep the cached library in memory. `GET /api/status` must not wake the drive.
+- Wake the video USB as soon as the app requests `/api/videos`, a video stream, or playback state. Do not suspend or rewrite the music disk on `/dev/sda1`.
+- If the iPad unmount request fails, recheck `/api/status`. Treat the unmount as successful when the video drive is no longer mounted.
 - Advertise the service on the LAN as `videoipad streamer`.
 - HTTP streams must support Range requests.
 
@@ -219,7 +229,7 @@ For `The Expanse/Serie1/episode.mkv`:
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/status` | `service`, mount state, `device`, `videoCount`, `baseUrl` |
+| `GET` | `/api/status` | `service`, `hostname`, mount state, `suspended`, `device`, `videoCount`, `baseUrl` |
 | `GET` | `/api/videos` | `{ "videos": [ ... ] }` |
 | `GET` | `/api/videos/<id>` | one video |
 | `GET`/`PUT` | `/api/videos/<id>/state` | read or update playback state |

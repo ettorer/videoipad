@@ -16,6 +16,7 @@ class StreamerServer {
     this.videoCount = 0,
     this.uuid,
     this.device,
+    this.hostname,
   });
 
   final String baseUrl;
@@ -25,14 +26,23 @@ class StreamerServer {
   final int videoCount;
   final String? uuid;
   final String? device;
+  final String? hostname;
+
+  String get displayName {
+    final hostName = hostname?.trim();
+    if (hostName != null && hostName.isNotEmpty) {
+      return '$name · $hostName';
+    }
+    return name;
+  }
 
   String get choiceLabel {
     final host = Uri.tryParse(baseUrl)?.host ?? baseUrl;
     final volume = volumeName?.trim();
     if (mounted && volume != null && volume.isNotEmpty) {
-      return '$name · $host · $volume';
+      return '$displayName · $host · $volume';
     }
-    return '$name · $host';
+    return '$displayName · $host';
   }
 
   factory StreamerServer.fromStatus(String baseUrl, Map<String, dynamic> json) {
@@ -46,6 +56,7 @@ class StreamerServer {
       videoCount: json['videoCount'] as int? ?? 0,
       uuid: json['uuid'] as String?,
       device: json['device'] as String?,
+      hostname: json['hostname'] as String?,
     );
   }
 }
@@ -80,6 +91,40 @@ class StreamerVideo {
   final String? speechLanguage;
   final List<String> speechLanguages;
   final List<String> captionLanguages;
+
+  StreamerVideo copyWith({
+    int? progressMs,
+    bool? captionOff,
+    String? captionLanguage,
+    String? captionTitle,
+    String? speechLanguage,
+  }) {
+    return StreamerVideo(
+      id: id,
+      name: name,
+      path: path,
+      format: format,
+      url: url,
+      progressMs: progressMs ?? this.progressMs,
+      captionOff: captionOff ?? this.captionOff,
+      lengthMs: lengthMs,
+      captionLanguage: captionLanguage ?? this.captionLanguage,
+      captionTitle: captionTitle ?? this.captionTitle,
+      speechLanguage: speechLanguage ?? this.speechLanguage,
+      speechLanguages: speechLanguages,
+      captionLanguages: captionLanguages,
+    );
+  }
+
+  StreamerVideo applyState(Map<String, dynamic> state) {
+    return copyWith(
+      progressMs: state['progressMs'] as int? ?? progressMs,
+      captionOff: state['captionOff'] as bool? ?? captionOff,
+      captionLanguage: state['captionLanguage'] as String? ?? captionLanguage,
+      captionTitle: state['captionTitle'] as String? ?? captionTitle,
+      speechLanguage: state['speechLanguage'] as String? ?? speechLanguage,
+    );
+  }
 
   factory StreamerVideo.fromJson(Map<String, dynamic> json) {
     return StreamerVideo(
@@ -232,7 +277,10 @@ class StreamerClient {
   }
 
   Future<List<StreamerVideo>> listVideos(StreamerServer server) async {
-    final json = await _getJson(Uri.parse('${server.baseUrl}/api/videos'));
+    final json = await _getJson(
+      Uri.parse('${server.baseUrl}/api/videos'),
+      timeout: const Duration(seconds: 15),
+    );
     final videos = json['videos'];
     if (videos is! List) {
       return const [];
@@ -241,6 +289,10 @@ class StreamerClient {
         .whereType<Map>()
         .map((item) => StreamerVideo.fromJson(Map<String, dynamic>.from(item)))
         .toList();
+  }
+
+  Future<Map<String, dynamic>> getState(StreamerServer server, String videoId) {
+    return _getJson(Uri.parse('${server.baseUrl}/api/videos/$videoId/state'));
   }
 
   Future<void> saveState(
@@ -276,7 +328,12 @@ class StreamerClient {
   }
 
   Future<void> unmount(StreamerServer server) async {
-    await _sendJson('POST', Uri.parse('${server.baseUrl}/api/unmount'), const {});
+    await _sendJson(
+      'POST',
+      Uri.parse('${server.baseUrl}/api/unmount'),
+      const {},
+      timeout: const Duration(seconds: 20),
+    );
   }
 
   Future<StreamerServer?> discover({
@@ -390,9 +447,12 @@ class StreamerClient {
     return servers;
   }
 
-  Future<Map<String, dynamic>> _getJson(Uri uri) async {
+  Future<Map<String, dynamic>> _getJson(
+    Uri uri, {
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
     final request = await _http.getUrl(uri).timeout(const Duration(seconds: 3));
-    final response = await request.close().timeout(const Duration(seconds: 4));
+    final response = await request.close().timeout(timeout);
     final body = await utf8.decodeStream(response);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw HttpException('HTTP ${response.statusCode}', uri: uri);
@@ -410,12 +470,15 @@ class StreamerClient {
   Future<Map<String, dynamic>> _sendJson(
     String method,
     Uri uri,
-    Map<String, dynamic> payload,
-  ) async {
+    Map<String, dynamic> payload, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
     final request = await _http.openUrl(method, uri);
+    final bytes = utf8.encode(json.encode(payload));
     request.headers.contentType = ContentType.json;
-    request.write(json.encode(payload));
-    final response = await request.close().timeout(const Duration(seconds: 8));
+    request.contentLength = bytes.length;
+    request.add(bytes);
+    final response = await request.close().timeout(timeout);
     final body = await utf8.decodeStream(response);
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw HttpException(

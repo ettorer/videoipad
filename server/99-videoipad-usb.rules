@@ -1,0 +1,3 @@
+# Enable USB autosuspend on the Raspberry Pi video port (usb 4-1).
+# The music disk stays on the other USB port and is left unchanged.
+ACTION=="add", SUBSYSTEM=="usb", KERNEL=="4-1", TEST=="power/control", ATTR{power/control}="auto", ATTR{power/autosuspend_delay_ms}="300000"

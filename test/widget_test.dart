@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:videoipad/caption_preference.dart';
+import 'package:videoipad/library_screen.dart';
 import 'package:videoipad/main.dart';
 import 'package:videoipad/progress_store.dart';
 import 'package:videoipad/streamer_client.dart';
@@ -43,6 +44,16 @@ void main() {
     expect(formatLengthMs(video.lengthMs), '1h 57m');
   });
 
+  test('streamer display name includes the hostname', () {
+    const server = StreamerServer(
+      baseUrl: 'http://192.168.1.204:8765',
+      name: 'videoipad streamer',
+      mounted: false,
+      hostname: 'PI58',
+    );
+    expect(server.displayName, 'videoipad streamer · PI58');
+  });
+
   test('library listing groups videos by USB folder path', () {
     StreamerVideo video(String path) {
       final name = path.split('/').last;
@@ -74,6 +85,32 @@ void main() {
     final season = listingForFolder(videos, 'The Expanse/Serie1');
     expect(season.folders, isEmpty);
     expect(season.videos.map((item) => item.name), ['01.mkv', '02.mkv']);
+  });
+
+  test('cached library can update progress for the video just watched', () {
+    const server = StreamerServer(
+      baseUrl: 'http://192.168.1.204:8765',
+      name: 'videoipad streamer',
+      mounted: true,
+      hostname: 'PI58',
+    );
+    final video = StreamerVideo.fromJson({
+      'id': 'expanse-1',
+      'name': '01.mkv',
+      'path': 'The Expanse/Serie1/01.mkv',
+      'format': 'mkv',
+      'url': 'http://192.168.1.204:8765/media/expanse-1',
+      'progressMs': 1000,
+      'captionOff': false,
+    });
+    final cache = LibraryCache(
+      server: server,
+      videos: [video],
+      folder: 'The Expanse/Serie1',
+    );
+    final updated = cache.copyWithVideoProgress('expanse-1', 45000);
+    expect(updated.folder, 'The Expanse/Serie1');
+    expect(updated.videos.single.progressMs, 45000);
   });
 
   testWidgets('home screen offers opening a video', (tester) async {

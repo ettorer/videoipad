@@ -38,6 +38,7 @@ MIME_TYPES = {
     ".wmv": "video/x-ms-wmv",
 }
 SERVICE_NAME = "videoipad-streamer"
+DEFAULT_IDLE_SUSPEND_SECONDS = 300
 DEFAULT_PORT = 8765
 SSDP_ADDR = "239.255.255.250"
 SSDP_PORT = 1900
@@ -352,10 +353,37 @@ def is_hidden(name: str) -> bool:
     return name.startswith(".")
 
 
+def read_chunked_body(stream) -> bytes:
+    chunks: List[bytes] = []
+    while True:
+        line = stream.readline()
+        if not line:
+            break
+        size_token = line.split(b";", 1)[0].strip()
+        if not size_token:
+            continue
+        size = int(size_token, 16)
+        if size == 0:
+            while True:
+                trailer = stream.readline()
+                if trailer in (b"", b"\r\n", b"\n"):
+                    break
+            break
+        chunks.append(stream.read(size))
+        stream.read(2)
+    return b"".join(chunks)
+
+
 class UsbLibrary:
-    def __init__(self, forced_mount: Optional[str] = None, device: Optional[str] = None):
+    def __init__(
+        self,
+        forced_mount: Optional[str] = None,
+        device: Optional[str] = None,
+        idle_suspend_seconds: int = DEFAULT_IDLE_SUSPEND_SECONDS,
+    ):
         self.forced_mount = forced_mount
         self.device = device
+        self.idle_suspend_seconds = max(0, idle_suspend_seconds)
         self.lock = threading.RLock()
         self.mount_point: Optional[str] = None
         self.volume_name: Optional[str] = None
@@ -364,6 +392,10 @@ class UsbLibrary:
         self.last_error: Optional[str] = None
         self.open_media: List[Any] = []
         self.media_blocked = False
+        self.hold_unmounted = False
+        self.suspended = False
+        self.last_activity = time.monotonic()
+        self._suspend_warned = False
 
     def register_media(self, handle: Any) -> None:
         with self.lock:
@@ -395,9 +427,67 @@ class UsbLibrary:
         with self.lock:
             self.media_blocked = False
 
+    def note_activity(self) -> None:
+        with self.lock:
+            self.last_activity = time.monotonic()
+
+    def wake_for_request(self) -> None:
+        with self.lock:
+            blocked = self.media_blocked
+            suspended = self.suspended
+            device = self.device_node or self.device
+        if blocked:
+            return
+        if suspended:
+            self._resume_usb(device)
+            with self.lock:
+                self.suspended = False
+        self.note_activity()
+        if suspended:
+            self.refresh()
+
+    def maybe_suspend(self) -> None:
+        if self.idle_suspend_seconds <= 0 or platform.system() != "Linux":
+            return
+        with self.lock:
+            if (
+                self.suspended
+                or self.media_blocked
+                or self.hold_unmounted
+                or self.open_media
+                or not self.mount_point
+            ):
+                return
+            idle_for = time.monotonic() - self.last_activity
+            if idle_for < self.idle_suspend_seconds:
+                return
+            device = self.device_node or self.device
+        try:
+            os.sync()
+            self._suspend_usb(device)
+        except Exception as error:
+            if not self._suspend_warned:
+                print(f"USB suspend skipped: {error}")
+                self._suspend_warned = True
+            return
+        with self.lock:
+            self.suspended = True
+            self.last_error = None
+        print(f"Suspended {device or 'USB drive'} after {self.idle_suspend_seconds}s idle.")
+
     def refresh(self) -> None:
         with self.lock:
             if self.media_blocked:
+                return
+            if self.suspended:
+                device = self.device or self.device_node
+                if device and not os.path.exists(device):
+                    self.mount_point = None
+                    self.volume_name = None
+                    self.device_node = None
+                    self.videos = {}
+                    self.suspended = False
+                    self.hold_unmounted = False
                 return
         mount = self._find_mount()
         with self.lock:
@@ -406,6 +496,7 @@ class UsbLibrary:
                 self.volume_name = None
                 self.device_node = None
                 self.videos = {}
+                self.suspended = False
                 return
             mount_point, volume_name, device_node = mount
             changed = mount_point != self.mount_point
@@ -414,14 +505,16 @@ class UsbLibrary:
             self.device_node = device_node
             if changed or not self.videos:
                 self.videos = self._scan(mount_point)
-            else:
-                self._refresh_state_only()
+                self.last_activity = time.monotonic()
+            # Keep the cached library while idle. Walking the USB every few
+            # seconds prevents suspend and heats the drive.
 
     def status(self) -> Dict[str, Any]:
         with self.lock:
             return {
                 "service": SERVICE_NAME,
                 "mounted": self.mount_point is not None,
+                "suspended": self.suspended,
                 "volumeName": self.volume_name,
                 "mountPoint": self.mount_point,
                 "device": self.device_node or self.device,
@@ -430,6 +523,7 @@ class UsbLibrary:
             }
 
     def list_videos(self, base_url: str) -> List[Dict[str, Any]]:
+        self.wake_for_request()
         with self.lock:
             items = []
             for video in self.videos.values():
@@ -461,14 +555,19 @@ class UsbLibrary:
             return dict(video) if video else None
 
     def update_state(self, video_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        self.wake_for_request()
         video = self.get_video(video_id)
         if video is None:
             return None
         return write_state(video["path"], payload)
 
     def unmount(self) -> Dict[str, Any]:
+        self.wake_for_request()
         with self.lock:
             if not self.mount_point:
+                # A previous release may have blocked refresh. Leave the library
+                # able to see the drive again when it is mounted later.
+                self.media_blocked = False
                 raise RuntimeError("No USB drive is mounted.")
             mount_point = self.mount_point
             device_node = self.device_node
@@ -500,6 +599,8 @@ class UsbLibrary:
             self.videos = {}
             self.last_error = None
             self.media_blocked = False
+            self.hold_unmounted = True
+            self.suspended = False
         return {"unmounted": True, "volumeName": volume_name}
 
     def _refresh_state_only(self) -> None:
@@ -653,9 +754,14 @@ class UsbLibrary:
 
     def _find_linux_device_mount(self, device: str) -> Optional[Tuple[str, str, Optional[str]]]:
         if not os.path.exists(device):
+            self.hold_unmounted = False
             return None
         mounts = self._linux_mounts_for_device(device)
-        if not mounts:
+        if mounts:
+            self.hold_unmounted = False
+        elif self.hold_unmounted:
+            return None
+        else:
             self._try_linux_mount(device)
             mounts = self._linux_mounts_for_device(device)
         if not mounts:
@@ -689,6 +795,69 @@ class UsbLibrary:
         remaining = self._linux_mounts_for_device(device)
         if remaining:
             raise RuntimeError(f"{device} is still mounted at {', '.join(remaining)}")
+
+    def _usb_power_dir(self, device: Optional[str]) -> Optional[str]:
+        if not device:
+            return None
+        name = os.path.basename(os.path.realpath(device))
+        current = os.path.realpath(f"/sys/class/block/{name}")
+        while current and current != "/":
+            if os.path.exists(os.path.join(current, "idVendor")) and os.path.isdir(
+                os.path.join(current, "power")
+            ):
+                return os.path.join(current, "power")
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+        return None
+
+    def _write_sysfs(self, path: str, value: str) -> None:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(value)
+
+    def _read_sysfs(self, path: str) -> str:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+
+    def _suspend_usb(self, device: Optional[str]) -> None:
+        power_dir = self._usb_power_dir(device)
+        if power_dir is None:
+            raise RuntimeError(f"No USB power control for {device}")
+        delay_ms = max(1000, self.idle_suspend_seconds * 1000)
+        delay_path = os.path.join(power_dir, "autosuspend_delay_ms")
+        if os.path.exists(delay_path):
+            self._write_sysfs(delay_path, str(delay_ms))
+        self._write_sysfs(os.path.join(power_dir, "control"), "auto")
+        # Ask the kernel to suspend now that the idle timeout has already elapsed.
+        if os.path.exists(delay_path):
+            self._write_sysfs(delay_path, "0")
+
+    def _resume_usb(self, device: Optional[str]) -> None:
+        power_dir = self._usb_power_dir(device)
+        if power_dir is None:
+            return
+        try:
+            self._write_sysfs(os.path.join(power_dir, "control"), "on")
+        except OSError:
+            # File I/O also resumes an autosuspended USB device.
+            return
+        delay_path = os.path.join(power_dir, "autosuspend_delay_ms")
+        if os.path.exists(delay_path):
+            try:
+                self._write_sysfs(delay_path, str(max(1000, self.idle_suspend_seconds * 1000)))
+            except OSError:
+                pass
+        status_path = os.path.join(power_dir, "runtime_status")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                status = self._read_sysfs(status_path)
+            except OSError:
+                return
+            if status in {"active", "unsupported"}:
+                return
+            time.sleep(0.1)
 
 
 class StreamerServer(ThreadingHTTPServer):
@@ -725,9 +894,11 @@ class StreamerServer(ThreadingHTTPServer):
 
     def release_usb(self, keep=None) -> Dict[str, Any]:
         closed = self.library.release_media()
-        self.close_stream_clients(keep=keep)
-        time.sleep(0.2)
-        self.library.allow_media()
+        try:
+            self.close_stream_clients(keep=keep)
+            time.sleep(0.2)
+        finally:
+            self.library.allow_media()
         return {"released": True, "closedHandles": closed}
 
 
@@ -770,13 +941,19 @@ class StreamerHandler(BaseHTTPRequestHandler):
             elif path == "/api/status":
                 self._send_json(self._status_payload(), send_body)
             elif path == "/api/videos":
+                self.server.library.wake_for_request()
                 self._send_json({"videos": self.server.library.list_videos(self._base_url())}, send_body)
             elif path == "/api/release" and self.command == "POST":
                 self._send_json(self.server.release_usb(keep=self.connection), send_body)
             elif path == "/api/unmount" and self.command == "POST":
                 self.server.library.release_media()
-                self.server.close_stream_clients(keep=self.connection)
-                self._send_json(self.server.library.unmount(), send_body)
+                try:
+                    self.server.close_stream_clients(keep=self.connection)
+                    payload = self.server.library.unmount()
+                except Exception:
+                    self.server.library.allow_media()
+                    raise
+                self._send_json(payload, send_body)
             elif path.startswith("/api/videos/") and path.endswith("/state"):
                 video_id = path[len("/api/videos/") : -len("/state")]
                 self._handle_state(video_id, send_body)
@@ -801,6 +978,7 @@ class StreamerHandler(BaseHTTPRequestHandler):
                 return
 
     def _handle_state(self, video_id: str, send_body: bool) -> None:
+        self.server.library.wake_for_request()
         video = self.server.library.get_video(video_id)
         if video is None:
             self._send_json({"error": "Unknown video"}, send_body, status=404)
@@ -821,6 +999,7 @@ class StreamerHandler(BaseHTTPRequestHandler):
         self._send_json(video, send_body)
 
     def _handle_media(self, video_id: str, send_body: bool) -> None:
+        self.server.library.wake_for_request()
         video = self.server.library.get_video(video_id)
         if video is None or not os.path.exists(video["path"]):
             self._send_json({"error": "Unknown video"}, send_body=True, status=404)
@@ -835,6 +1014,7 @@ class StreamerHandler(BaseHTTPRequestHandler):
         payload.update(
             {
                 "name": "videoipad streamer",
+                "hostname": socket.gethostname(),
                 "uuid": self.server.device_uuid,
                 "baseUrl": self._base_url(),
                 "httpPort": self.server.port,
@@ -884,7 +1064,12 @@ class StreamerHandler(BaseHTTPRequestHandler):
             f"<a href='{escape(item['url'])}'>stream</a></li>"
             for item in videos
         ) or "<li>No videos. Waiting for a USB drive.</li>"
-        mounted = "mounted" if status["mounted"] else "waiting for USB"
+        if status.get("suspended"):
+            mounted = "suspended"
+        elif status["mounted"]:
+            mounted = "mounted"
+        else:
+            mounted = "waiting for USB"
         return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>videoipad streamer</title></head>
 <body>
@@ -895,11 +1080,15 @@ class StreamerHandler(BaseHTTPRequestHandler):
 </body></html>
 """
 
-    def _read_json(self) -> Dict[str, Any]:
+    def _read_body(self) -> bytes:
+        encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in encoding:
+            return read_chunked_body(self.rfile)
         length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
-        if not raw:
-            return {}
+        return self.rfile.read(length) if length else b""
+
+    def _read_json(self) -> Dict[str, Any]:
+        raw = self._read_body() or b"{}"
         payload = json.loads(raw.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("JSON object required")
@@ -1109,6 +1298,7 @@ def watch_library(library: UsbLibrary, stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         try:
             library.refresh()
+            library.maybe_suspend()
             library.last_error = None
         except Exception as error:
             library.last_error = str(error)
@@ -1121,11 +1311,21 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--mount", help="Use this mount point instead of waiting for USB")
     parser.add_argument("--device", help="Wait for this Linux block device, for example /dev/sdb1")
+    parser.add_argument(
+        "--idle-suspend-seconds",
+        type=int,
+        default=DEFAULT_IDLE_SUSPEND_SECONDS,
+        help="Suspend the video USB drive after this many idle seconds. 0 disables suspend.",
+    )
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     device_uuid = load_or_create_uuid(os.path.join(script_dir, ".streamer_uuid"))
-    library = UsbLibrary(forced_mount=args.mount, device=args.device)
+    library = UsbLibrary(
+        forced_mount=args.mount,
+        device=args.device,
+        idle_suspend_seconds=args.idle_suspend_seconds,
+    )
     library.refresh()
 
     stop_event = threading.Event()
