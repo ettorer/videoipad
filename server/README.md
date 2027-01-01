@@ -23,5 +23,8 @@ On the Raspberry Pi, `videoipad-streamer.service` runs the `--device /dev/sdb1` 
 - `POST /api/unmount` close handles, then unmount the video drive and leave it unmounted until it is plugged in again
 - `GET /media/<id>` HTTP stream with Range support
 - `GET /device.xml` UPnP device description
+- `POST /dlna/control/ContentDirectory` SOAP `Browse` for smart TVs and other DLNA clients
+
+If a TV shows no content, turn it fully off and on. To trace its requests, run `touch dlna_trace.log` next to `video_streamer.py`, open the source on the TV, and read the file. Delete it to stop tracing.
 
 Playback state is stored on the USB drive next to each video as `.<filename>.json`, and progress is also written to the older `.<filename>` file.

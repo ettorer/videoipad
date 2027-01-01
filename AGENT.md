@@ -237,6 +237,14 @@ For `The Expanse/Serie1/episode.mkv`:
 | `POST` | `/api/unmount` | close handles and unmount the video device |
 | `GET` | `/media/<id>` | stream with `Range` / `206` |
 | `GET` | `/device.xml` | UPnP MediaServer description |
+| `GET` | `/dlna/ContentDirectory.xml`, `/dlna/ConnectionManager.xml` | UPnP service descriptions |
+| `POST` | `/dlna/control/ContentDirectory`, `/dlna/control/ConnectionManager` | SOAP actions used by TVs, mainly `Browse` |
+
+TVs use the SOAP services, the iPad app uses `/api/`. `Browse` answers from the cached library and does not wake the USB drive; playing a file does. Samsung clients get `video/x-mkv` for MKV files. Event subscriptions are accepted, but no change events are sent. There is no transcoding.
+
+The streamer sends `ssdp:byebye` at startup and on SIGTERM, so TVs drop a cached `device.xml`. Keep this: TVs otherwise may use an old description for up to 30 minutes.
+
+To trace a TV, create an empty `dlna_trace.log` next to `video_streamer.py`. Discovery, SOAP and media requests are then logged with their headers and XML bodies, up to about 5 MB. Delete the file to stop. No restart is needed. Tested with a Samsung UE65KS8000 (2016).
 
 `POST /api/unmount` on the Pi must unmount `/dev/sdb1` only.
 

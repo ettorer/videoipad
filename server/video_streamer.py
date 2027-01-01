@@ -8,12 +8,16 @@ import hashlib
 import json
 import os
 import platform
+import signal
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ElementTree
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
@@ -42,7 +46,11 @@ DEFAULT_IDLE_SUSPEND_SECONDS = 300
 DEFAULT_PORT = 8765
 SSDP_ADDR = "239.255.255.250"
 SSDP_PORT = 1900
-SERVER_ID = "UPnP/1.1 videoipad-streamer/1.0"
+SERVER_ID = "Linux/1.0 UPnP/1.0 videoipad-streamer/1.0"
+CONTENT_DIRECTORY = "urn:schemas-upnp-org:service:ContentDirectory:1"
+CONNECTION_MANAGER = "urn:schemas-upnp-org:service:ConnectionManager:1"
+# OP=01: byte ranges are supported. CI=0: the file is sent without transcoding.
+DLNA_FEATURES = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 
 
 def lan_ip() -> str:
@@ -353,6 +361,13 @@ def is_hidden(name: str) -> bool:
     return name.startswith(".")
 
 
+def file_size(path: str) -> Optional[int]:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
 def read_chunked_body(stream) -> bytes:
     chunks: List[bytes] = []
     while True:
@@ -549,6 +564,11 @@ class UsbLibrary:
             items.sort(key=lambda item: item["path"].lower())
             return items
 
+    def cached_videos(self) -> List[Dict[str, Any]]:
+        """Return the scanned library without touching or waking the USB drive."""
+        with self.lock:
+            return [dict(video) for video in self.videos.values()]
+
     def get_video(self, video_id: str) -> Optional[Dict[str, Any]]:
         with self.lock:
             video = self.videos.get(video_id)
@@ -637,6 +657,7 @@ class UsbLibrary:
                     "relativePath": relative,
                     "path": path,
                     "format": extension.lstrip("."),
+                    "size": file_size(path),
                     "lengthMs": probe.get("lengthMs"),
                     "speechLanguages": probe.get("speechLanguages") or [],
                     "captionLanguages": probe.get("captionLanguages") or [],
@@ -860,6 +881,270 @@ class UsbLibrary:
             time.sleep(0.1)
 
 
+class UpnpError(Exception):
+    def __init__(self, code: int, description: str):
+        super().__init__(description)
+        self.code = code
+        self.description = description
+
+
+# Service descriptions: action -> [(argument, direction, related state variable)].
+CONTENT_DIRECTORY_ACTIONS = {
+    "GetSearchCapabilities": [("SearchCaps", "out", "SearchCapabilities")],
+    "GetSortCapabilities": [("SortCaps", "out", "SortCapabilities")],
+    "GetSystemUpdateID": [("Id", "out", "SystemUpdateID")],
+    "Browse": [
+        ("ObjectID", "in", "A_ARG_TYPE_ObjectID"),
+        ("BrowseFlag", "in", "A_ARG_TYPE_BrowseFlag"),
+        ("Filter", "in", "A_ARG_TYPE_Filter"),
+        ("StartingIndex", "in", "A_ARG_TYPE_Index"),
+        ("RequestedCount", "in", "A_ARG_TYPE_Count"),
+        ("SortCriteria", "in", "A_ARG_TYPE_SortCriteria"),
+        ("Result", "out", "A_ARG_TYPE_Result"),
+        ("NumberReturned", "out", "A_ARG_TYPE_Count"),
+        ("TotalMatches", "out", "A_ARG_TYPE_Count"),
+        ("UpdateID", "out", "A_ARG_TYPE_UpdateID"),
+    ],
+    "X_GetFeatureList": [("FeatureList", "out", "A_ARG_TYPE_Featurelist")],
+}
+CONTENT_DIRECTORY_VARIABLES = {
+    "SearchCapabilities": "string",
+    "SortCapabilities": "string",
+    "SystemUpdateID": "ui4",
+    "A_ARG_TYPE_ObjectID": "string",
+    "A_ARG_TYPE_BrowseFlag": "string",
+    "A_ARG_TYPE_Filter": "string",
+    "A_ARG_TYPE_Index": "ui4",
+    "A_ARG_TYPE_Count": "ui4",
+    "A_ARG_TYPE_SortCriteria": "string",
+    "A_ARG_TYPE_Result": "string",
+    "A_ARG_TYPE_UpdateID": "ui4",
+    "A_ARG_TYPE_Featurelist": "string",
+}
+CONNECTION_MANAGER_ACTIONS = {
+    "GetProtocolInfo": [
+        ("Source", "out", "SourceProtocolInfo"),
+        ("Sink", "out", "SinkProtocolInfo"),
+    ],
+    "GetCurrentConnectionIDs": [("ConnectionIDs", "out", "CurrentConnectionIDs")],
+    "GetCurrentConnectionInfo": [
+        ("ConnectionID", "in", "A_ARG_TYPE_ConnectionID"),
+        ("RcsID", "out", "A_ARG_TYPE_RcsID"),
+        ("AVTransportID", "out", "A_ARG_TYPE_AVTransportID"),
+        ("ProtocolInfo", "out", "A_ARG_TYPE_ProtocolInfo"),
+        ("PeerConnectionManager", "out", "A_ARG_TYPE_ConnectionManager"),
+        ("PeerConnectionID", "out", "A_ARG_TYPE_ConnectionID"),
+        ("Direction", "out", "A_ARG_TYPE_Direction"),
+        ("Status", "out", "A_ARG_TYPE_ConnectionStatus"),
+    ],
+}
+CONNECTION_MANAGER_VARIABLES = {
+    "SourceProtocolInfo": "string",
+    "SinkProtocolInfo": "string",
+    "CurrentConnectionIDs": "string",
+    "A_ARG_TYPE_ConnectionID": "i4",
+    "A_ARG_TYPE_RcsID": "i4",
+    "A_ARG_TYPE_AVTransportID": "i4",
+    "A_ARG_TYPE_ProtocolInfo": "string",
+    "A_ARG_TYPE_ConnectionManager": "string",
+    "A_ARG_TYPE_Direction": "string",
+    "A_ARG_TYPE_ConnectionStatus": "string",
+}
+VARIABLE_CHOICES = {
+    "A_ARG_TYPE_BrowseFlag": ["BrowseMetadata", "BrowseDirectChildren"],
+    "A_ARG_TYPE_Direction": ["Input", "Output"],
+    "A_ARG_TYPE_ConnectionStatus": [
+        "OK",
+        "ContentFormatMismatch",
+        "InsufficientBandwidth",
+        "UnreliableChannel",
+        "Unknown",
+    ],
+}
+EVENTED_VARIABLES = {
+    "SystemUpdateID",
+    "SourceProtocolInfo",
+    "SinkProtocolInfo",
+    "CurrentConnectionIDs",
+}
+
+
+def service_description(actions: Dict[str, Any], variables: Dict[str, str]) -> str:
+    parts = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<scpd xmlns="urn:schemas-upnp-org:service-1-0">',
+        "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>",
+    ]
+    for action, arguments in actions.items():
+        parts.append(f"<action><name>{action}</name><argumentList>")
+        for name, direction, variable in arguments:
+            parts.append(
+                f"<argument><name>{name}</name><direction>{direction}</direction>"
+                f"<relatedStateVariable>{variable}</relatedStateVariable></argument>"
+            )
+        parts.append("</argumentList></action>")
+    parts.append("</actionList><serviceStateTable>")
+    for name, data_type in variables.items():
+        evented = "yes" if name in EVENTED_VARIABLES else "no"
+        parts.append(f'<stateVariable sendEvents="{evented}"><name>{name}</name><dataType>{data_type}</dataType>')
+        choices = VARIABLE_CHOICES.get(name)
+        if choices:
+            values = "".join(f"<allowedValue>{choice}</allowedValue>" for choice in choices)
+            parts.append(f"<allowedValueList>{values}</allowedValueList>")
+        parts.append("</stateVariable>")
+    parts.append("</serviceStateTable></scpd>")
+    return "".join(parts)
+
+
+def xml_text(value: Any) -> str:
+    text = "".join(char for char in str(value) if char >= " " or char in "\t\n\r")
+    return escape(text, {'"': "&quot;"})
+
+
+def media_type(extension: str, samsung: bool = False) -> str:
+    # Samsung TVs list Matroska files only under their own MIME name.
+    if samsung and extension == "mkv":
+        return "video/x-mkv"
+    return MIME_TYPES.get("." + extension, "application/octet-stream")
+
+
+def dlna_duration(length_ms: int) -> str:
+    seconds, millis = divmod(int(length_ms), 1000)
+    return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}.{millis:03d}"
+
+
+class ContentTree:
+    """The USB folder tree as UPnP objects. The root object ID is always "0"."""
+
+    def __init__(self, videos: List[Dict[str, Any]], base_url: str, samsung: bool = False):
+        self.base_url = base_url
+        self.samsung = samsung
+        self.folders: Dict[str, str] = {"0": ""}
+        self.videos: Dict[str, Dict[str, Any]] = {}
+        self.subfolders: Dict[str, List[str]] = {"": []}
+        self.items: Dict[str, List[Dict[str, Any]]] = {"": []}
+        for video in sorted(videos, key=lambda item: item["relativePath"].lower()):
+            folder = ""
+            for name in video["relativePath"].split("/")[:-1]:
+                parent = folder
+                folder = f"{parent}/{name}" if parent else name
+                if folder not in self.subfolders:
+                    self.subfolders[folder] = []
+                    self.items[folder] = []
+                    self.subfolders[parent].append(folder)
+                    self.folders[self.folder_id(folder)] = folder
+            self.items[folder].append(video)
+            self.videos["v-" + video["id"]] = video
+        # Changes whenever the library changes, so TVs know to reload it.
+        self.update_id = zlib.crc32("".join(sorted(self.videos)).encode("utf-8"))
+
+    @staticmethod
+    def folder_id(folder: str) -> str:
+        return "d-" + video_id_for(folder) if folder else "0"
+
+    def browse(self, object_id: str, flag: str, start: int, count: int) -> Tuple[str, int, int]:
+        if object_id not in self.folders and object_id not in self.videos:
+            raise UpnpError(701, "No such object")
+        if flag == "BrowseMetadata":
+            if object_id in self.folders:
+                entries = [self._container(self.folders[object_id])]
+            else:
+                entries = [self._item(self.videos[object_id])]
+            return self._didl(entries), 1, 1
+        if flag != "BrowseDirectChildren":
+            raise UpnpError(402, "Invalid Args")
+        if object_id not in self.folders:
+            return self._didl([]), 0, 0
+        folder = self.folders[object_id]
+        children: List[Any] = [*self.subfolders[folder], *self.items[folder]]
+        page = children[start : start + count] if count else children[start:]
+        entries = [
+            self._container(child) if isinstance(child, str) else self._item(child) for child in page
+        ]
+        return self._didl(entries), len(entries), len(children)
+
+    def _container(self, folder: str) -> str:
+        parent = self.folder_id(folder.rpartition("/")[0]) if folder else "-1"
+        title = folder.rpartition("/")[2] or "videoipad streamer"
+        children = len(self.subfolders[folder]) + len(self.items[folder])
+        return (
+            f'<container id="{self.folder_id(folder)}" parentID="{parent}" restricted="1" '
+            f'searchable="0" childCount="{children}"><dc:title>{xml_text(title)}</dc:title>'
+            "<upnp:class>object.container.storageFolder</upnp:class></container>"
+        )
+
+    def _item(self, video: Dict[str, Any]) -> str:
+        parent = self.folder_id(video["relativePath"].rpartition("/")[0])
+        extension = video["format"]
+        attributes = f'protocolInfo="http-get:*:{media_type(extension, self.samsung)}:{DLNA_FEATURES}"'
+        if video.get("size") is not None:
+            attributes += f' size="{video["size"]}"'
+        if video.get("lengthMs"):
+            attributes += f' duration="{dlna_duration(video["lengthMs"])}"'
+        url = xml_text(f"{self.base_url}/media/{video['id']}.{extension}")
+        return (
+            f'<item id="v-{video["id"]}" parentID="{parent}" restricted="1">'
+            f"<dc:title>{xml_text(os.path.splitext(video['name'])[0])}</dc:title>"
+            "<upnp:class>object.item.videoItem</upnp:class>"
+            f"<res {attributes}>{url}</res></item>"
+        )
+
+    @staticmethod
+    def _didl(entries: List[str]) -> str:
+        return (
+            '<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
+            'xmlns:dc="http://purl.org/dc/elements/1.1/" '
+            'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">' + "".join(entries) + "</DIDL-Lite>"
+        )
+
+
+def parse_soap(body: bytes) -> Tuple[str, str, Dict[str, str]]:
+    """Return the service type, action name, and arguments of a SOAP request."""
+    try:
+        envelope = ElementTree.fromstring(body)
+    except ElementTree.ParseError:
+        raise UpnpError(402, "Invalid Args")
+    soap_body = envelope.find("{http://schemas.xmlsoap.org/soap/envelope/}Body")
+    if soap_body is None or len(soap_body) == 0:
+        raise UpnpError(401, "Invalid Action")
+    service, _, action = soap_body[0].tag.lstrip("{").rpartition("}")
+    return service, action, {child.tag.rpartition("}")[2]: child.text or "" for child in soap_body[0]}
+
+
+def soap_envelope(content: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+        's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">'
+        f"<s:Body>{content}</s:Body></s:Envelope>"
+    ).encode("utf-8")
+
+
+class Trace:
+    """Full DLNA request log. Active while its file exists, so no restart is needed."""
+
+    MAX_BYTES = 5 * 1024 * 1024
+
+    def __init__(self, path: str):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def write(self, peer: str, title: str, content: Any = "") -> None:
+        if isinstance(content, bytes):
+            content = content.decode("utf-8", "replace")
+        try:
+            with self.lock:
+                if not os.path.exists(self.path) or os.path.getsize(self.path) > self.MAX_BYTES:
+                    return
+                with open(self.path, "a", encoding="utf-8") as output:
+                    output.write(f"=== {time.strftime('%H:%M:%S')} {peer} {title}\n{content.strip()}\n\n")
+        except OSError:
+            pass
+
+
+TRACE = Trace(os.path.join(os.path.dirname(os.path.abspath(__file__)), "dlna_trace.log"))
+
+
 class StreamerServer(ThreadingHTTPServer):
     def __init__(self, address, handler, library: UsbLibrary, device_uuid: str, port: int):
         super().__init__(address, handler)
@@ -904,6 +1189,8 @@ class StreamerServer(ThreadingHTTPServer):
 
 class StreamerHandler(BaseHTTPRequestHandler):
     server: StreamerServer
+    # TVs expect HTTP/1.1. Every response still closes its connection.
+    protocol_version = "HTTP/1.1"
 
     def setup(self) -> None:
         super().setup()
@@ -917,6 +1204,40 @@ class StreamerHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:
         print("[%s] %s" % (self.log_date_time_string(), format % args))
+
+    def version_string(self) -> str:
+        return SERVER_ID
+
+    def parse_request(self) -> bool:
+        self.path = ""
+        valid = super().parse_request()
+        if valid:
+            self._trace("request", f"{self.requestline}\n{self.headers}")
+        return valid
+
+    def _trace(self, title: str, content: Any) -> None:
+        # The iPad API is left out, except for SOAP sent there by a TV with an old device.xml.
+        headers = getattr(self, "headers", None)
+        if not self.path.startswith("/api/") or (headers and headers.get("SOAPACTION")):
+            TRACE.write(f"{self.client_address[0]}:{self.client_address[1]}", title, content)
+
+    def end_headers(self) -> None:
+        self.send_header("Connection", "close")
+        self._trace("response", b"".join(getattr(self, "_headers_buffer", [])))
+        super().end_headers()
+
+    def do_SUBSCRIBE(self) -> None:
+        # TVs subscribe before browsing. Accept it; they re-browse to see changes.
+        self.send_response(200)
+        self.send_header("SID", self.headers.get("SID") or f"uuid:{uuid.uuid4()}")
+        self.send_header("TIMEOUT", "Second-1800")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_UNSUBSCRIBE(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_HEAD(self) -> None:
         self._dispatch(send_body=False)
@@ -938,6 +1259,16 @@ class StreamerHandler(BaseHTTPRequestHandler):
                 self._send_html(self._status_page(), send_body)
             elif path == "/device.xml":
                 self._send_bytes(self._device_xml().encode("utf-8"), "text/xml; charset=utf-8", send_body)
+            elif path == "/dlna/ContentDirectory.xml":
+                self._send_xml(
+                    service_description(CONTENT_DIRECTORY_ACTIONS, CONTENT_DIRECTORY_VARIABLES), send_body
+                )
+            elif path == "/dlna/ConnectionManager.xml":
+                self._send_xml(
+                    service_description(CONNECTION_MANAGER_ACTIONS, CONNECTION_MANAGER_VARIABLES), send_body
+                )
+            elif path.startswith("/dlna/control/") and self.command == "POST":
+                self._handle_soap()
             elif path == "/api/status":
                 self._send_json(self._status_payload(), send_body)
             elif path == "/api/videos":
@@ -961,7 +1292,8 @@ class StreamerHandler(BaseHTTPRequestHandler):
                 video_id = path[len("/api/videos/") :]
                 self._handle_video_info(video_id, send_body)
             elif path.startswith("/media/"):
-                video_id = path[len("/media/") :]
+                # TVs get URLs with a file extension, the iPad app without one.
+                video_id = path[len("/media/") :].partition(".")[0]
                 self._handle_media(video_id, send_body)
             else:
                 self._send_json({"error": "Not found"}, send_body, status=404)
@@ -1007,7 +1339,84 @@ class StreamerHandler(BaseHTTPRequestHandler):
         if self.server.library.media_blocked:
             self._send_json({"error": "USB media is released for unmount."}, send_body=True, status=409)
             return
-        self._send_file(video["path"], MIME_TYPES.get("." + video["format"], "application/octet-stream"), send_body)
+        self._send_file(video["path"], media_type(video["format"], self._is_samsung()), send_body)
+
+    def _is_samsung(self) -> bool:
+        agent = " ".join(
+            self.headers.get(name) or "" for name in ("User-Agent", "X-AV-Client-Info")
+        ).lower()
+        return "samsung" in agent or "sec_hhp" in agent
+
+    def _handle_soap(self) -> None:
+        try:
+            service, action, arguments = parse_soap(self._read_body())
+            if service == CONTENT_DIRECTORY:
+                values = self._content_directory(action, arguments)
+            elif service == CONNECTION_MANAGER:
+                values = self._connection_manager(action)
+            else:
+                raise UpnpError(401, "Invalid Action")
+        except UpnpError as error:
+            fault = (
+                "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>"
+                f'<UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>{error.code}</errorCode>'
+                f"<errorDescription>{error.description}</errorDescription></UPnPError></detail></s:Fault>"
+            )
+            self._send_bytes(soap_envelope(fault), 'text/xml; charset="utf-8"', True, status=500)
+            return
+        body = "".join(f"<{name}>{xml_text(value)}</{name}>" for name, value in values.items())
+        response = f'<u:{action}Response xmlns:u="{service}">{body}</u:{action}Response>'
+        self._send_bytes(soap_envelope(response), 'text/xml; charset="utf-8"', True)
+
+    def _content_directory(self, action: str, arguments: Dict[str, str]) -> Dict[str, Any]:
+        if action == "GetSearchCapabilities":
+            return {"SearchCaps": ""}
+        if action == "GetSortCapabilities":
+            return {"SortCaps": ""}
+        if action == "X_GetFeatureList":
+            # Samsung asks which container holds videos.
+            return {
+                "FeatureList": '<Features xmlns="urn:schemas-upnp-org:av:avs">'
+                '<Feature name="samsung.com_BASICVIEW" version="1">'
+                '<container id="0" type="object.item.videoItem"/></Feature></Features>'
+            }
+        tree = ContentTree(self.server.library.cached_videos(), self._base_url(), self._is_samsung())
+        if action == "GetSystemUpdateID":
+            return {"Id": tree.update_id}
+        if action != "Browse":
+            raise UpnpError(401, "Invalid Action")
+        try:
+            start = max(0, int(arguments.get("StartingIndex") or 0))
+            count = max(0, int(arguments.get("RequestedCount") or 0))
+        except ValueError:
+            raise UpnpError(402, "Invalid Args")
+        result, returned, total = tree.browse(
+            arguments.get("ObjectID", ""), arguments.get("BrowseFlag", ""), start, count
+        )
+        return {
+            "Result": result,
+            "NumberReturned": returned,
+            "TotalMatches": total,
+            "UpdateID": tree.update_id,
+        }
+
+    def _connection_manager(self, action: str) -> Dict[str, Any]:
+        if action == "GetProtocolInfo":
+            types = sorted({*MIME_TYPES.values(), "video/x-mkv"})
+            return {"Source": ",".join(f"http-get:*:{name}:*" for name in types), "Sink": ""}
+        if action == "GetCurrentConnectionIDs":
+            return {"ConnectionIDs": "0"}
+        if action == "GetCurrentConnectionInfo":
+            return {
+                "RcsID": -1,
+                "AVTransportID": -1,
+                "ProtocolInfo": "",
+                "PeerConnectionManager": "",
+                "PeerConnectionID": -1,
+                "Direction": "Output",
+                "Status": "OK",
+            }
+        raise UpnpError(401, "Invalid Action")
 
     def _status_payload(self) -> Dict[str, Any]:
         payload = self.server.library.status()
@@ -1033,9 +1442,10 @@ class StreamerHandler(BaseHTTPRequestHandler):
         friendly = escape("videoipad streamer")
         uuid_value = escape(self.server.device_uuid)
         return f"""<?xml version="1.0"?>
-<root xmlns="urn:schemas-upnp-org:device-1-0">
+<root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0">
   <specVersion><major>1</major><minor>0</minor></specVersion>
   <device>
+    <dlna:X_DLNADOC>DMS-1.50</dlna:X_DLNADOC>
     <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
     <friendlyName>{friendly}</friendlyName>
     <manufacturer>videoipad</manufacturer>
@@ -1047,9 +1457,16 @@ class StreamerHandler(BaseHTTPRequestHandler):
       <service>
         <serviceType>urn:schemas-upnp-org:service:ContentDirectory:1</serviceType>
         <serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId>
-        <controlURL>/api/videos</controlURL>
-        <eventSubURL>/api/status</eventSubURL>
-        <SCPDURL>/api/videos</SCPDURL>
+        <controlURL>/dlna/control/ContentDirectory</controlURL>
+        <eventSubURL>/dlna/event/ContentDirectory</eventSubURL>
+        <SCPDURL>/dlna/ContentDirectory.xml</SCPDURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+        <serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>
+        <controlURL>/dlna/control/ConnectionManager</controlURL>
+        <eventSubURL>/dlna/event/ConnectionManager</eventSubURL>
+        <SCPDURL>/dlna/ConnectionManager.xml</SCPDURL>
       </service>
     </serviceList>
   </device>
@@ -1083,9 +1500,12 @@ class StreamerHandler(BaseHTTPRequestHandler):
     def _read_body(self) -> bytes:
         encoding = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in encoding:
-            return read_chunked_body(self.rfile)
-        length = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(length) if length else b""
+            body = read_chunked_body(self.rfile)
+        else:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+        self._trace("request body", body)
+        return body
 
     def _read_json(self) -> Dict[str, Any]:
         raw = self._read_body() or b"{}"
@@ -1098,6 +1518,9 @@ class StreamerHandler(BaseHTTPRequestHandler):
         data = json.dumps(payload, indent=2).encode("utf-8")
         self._send_bytes(data, "application/json; charset=utf-8", send_body, status)
 
+    def _send_xml(self, xml: str, send_body: bool) -> None:
+        self._send_bytes(xml.encode("utf-8"), 'text/xml; charset="utf-8"', send_body)
+
     def _send_html(self, html: str, send_body: bool) -> None:
         self._send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", send_body)
 
@@ -1108,6 +1531,7 @@ class StreamerHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         if send_body and self.command != "HEAD":
+            self._trace("response body", data)
             self.wfile.write(data)
 
     def _send_file(self, path: str, content_type: str, send_body: bool) -> None:
@@ -1129,6 +1553,7 @@ class StreamerHandler(BaseHTTPRequestHandler):
             if start >= size or start < 0 or end < start:
                 self.send_response(416)
                 self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             end = min(end, size - 1)
@@ -1137,6 +1562,8 @@ class StreamerHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", DLNA_FEATURES)
         self.send_header("Content-Length", str(length))
         self.send_header("Access-Control-Allow-Origin", "*")
         if status == 206:
@@ -1184,6 +1611,9 @@ class SsdpAdvertiser(threading.Thread):
         sock.settimeout(1.0)
         self.sock = sock
         last_notify = 0.0
+        # Makes TVs drop a description cached from an earlier run.
+        self._notify_byebye()
+        self.stop_event.wait(1.0)
         while not self.stop_event.is_set():
             now = time.time()
             if now - last_notify >= 30:
@@ -1204,7 +1634,9 @@ class SsdpAdvertiser(threading.Thread):
                     key, value = line.split(":", 1)
                     headers[key.strip().lower()] = value.strip()
             target = headers.get("st", "ssdp:all")
-            if self._matches(target):
+            answered = self._matches(target)
+            TRACE.write(addr[0], f"discovery ({'answered' if answered else 'ignored'})", text)
+            if answered:
                 self._reply(addr, target)
 
     def stop(self) -> None:
@@ -1222,7 +1654,8 @@ class SsdpAdvertiser(threading.Thread):
             "upnp:rootdevice",
             f"uuid:{self.device_uuid}",
             "urn:schemas-upnp-org:device:MediaServer:1",
-            "urn:schemas-upnp-org:service:ContentDirectory:1",
+            CONTENT_DIRECTORY,
+            CONNECTION_MANAGER,
         }
         return target in wanted
 
@@ -1254,7 +1687,8 @@ class SsdpAdvertiser(threading.Thread):
                 for extra in (
                     "upnp:rootdevice",
                     f"uuid:{self.device_uuid}",
-                    "urn:schemas-upnp-org:service:ContentDirectory:1",
+                    CONTENT_DIRECTORY,
+                    CONNECTION_MANAGER,
                 ):
                     extra_message = message.replace(f"ST: {st}", f"ST: {extra}").replace(
                         f"USN: {self._usn(st)}", f"USN: {self._usn(extra)}"
@@ -1266,7 +1700,8 @@ class SsdpAdvertiser(threading.Thread):
             "upnp:rootdevice",
             f"uuid:{self.device_uuid}",
             "urn:schemas-upnp-org:device:MediaServer:1",
-            "urn:schemas-upnp-org:service:ContentDirectory:1",
+            CONTENT_DIRECTORY,
+            CONNECTION_MANAGER,
         ]
         sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sender.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 4)
@@ -1318,6 +1753,8 @@ def main() -> None:
         help="Suspend the video USB drive after this many idle seconds. 0 disables suspend.",
     )
     args = parser.parse_args()
+    # Under systemd stdout is a pipe; write each line to the journal at once.
+    sys.stdout.reconfigure(line_buffering=True)
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     device_uuid = load_or_create_uuid(os.path.join(script_dir, ".streamer_uuid"))
@@ -1343,6 +1780,12 @@ def main() -> None:
         print(f"Waiting for {args.device} to be mounted...")
     else:
         print("Waiting for a USB drive...")
+
+    def handle_sigterm(signum, frame):
+        # systemd stops the service with SIGTERM; leave through the normal shutdown.
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

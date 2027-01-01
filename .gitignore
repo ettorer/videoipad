@@ -49,5 +49,6 @@ app.*.map.json
 
 # Local streamer and scratch files
 server/.streamer_uuid
+server/dlna_trace.log
 .tmp/
 

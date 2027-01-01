@@ -39,6 +39,7 @@ The iPad asks for Local Network access the first time it searches for a streamer
 - Serves a JSON library and HTTP streams with Range support, so the iPad can seek.
 - Stores playback state on the USB drive.
 - Answers SSDP searches and publishes a UPnP MediaServer description at `/device.xml`.
+- Lets DLNA clients such as smart TVs browse the folders and play the files. Files are sent as they are, without transcoding, so the TV must support their video and audio codecs.
 - Can close open video handles and unmount the drive so it can be swapped.
 - Suspends the video USB after 5 minutes of no list or stream requests, then wakes it when the app asks for the library or a video.
 
